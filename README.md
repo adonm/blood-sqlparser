@@ -14,7 +14,7 @@ Produces a flat, arena-indexed AST (`AstArena` with `ExprId` / `QueryId` / `Tabl
 
 ## Installation
 
-Add `sqlparser` to your Blood package (targets Blood `v0.0.19`):
+Add `sqlparser` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
 blood pkg add --name sqlparser github:adonm/blood-sqlparser@v0.1.0
