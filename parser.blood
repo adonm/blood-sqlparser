@@ -14,6 +14,14 @@ priv struct Parser {
     in_subquery_depth: u32 = 0u32
     in_create_view: bool = false
     expr_depth: u32 = 0u32
+    lambda_params: Vec<str> = []
+}
+
+priv fn p_has_lambda_param(p: Parser, up: str) -> bool {
+    for lp in p.lambda_params {
+        if lp == up { return true }
+    }
+    false
 }
 
 priv fn p_token_near_str(p: Parser, t: Token) -> str {
@@ -447,7 +455,11 @@ priv fn p_is_query_at(p: Parser, idx: u64) -> bool {
         cur += 1
         parens += 1
     }
-    if parens == 0 || !p_is_direct_query_kw_at(p, cur) { return false }
+    let is_paren_meta = parens > 0 && cur < p.tokens.len() && p.tokens[cur].kind == .Ident && {
+        let mkw = to_upper_ascii(p.tokens[cur].text)
+        mkw == "SHOW" || mkw == "DESCRIBE" || mkw == "DESC" || mkw == "SUMMARIZE"
+    }
+    if parens == 0 || (!p_is_direct_query_kw_at(p, cur) && !is_paren_meta) { return false }
     if parens > 200 { return true }
     let level = parens
     while level > 0 {
@@ -472,7 +484,7 @@ priv fn is_higher_order_func(up: str) -> bool {
 
 priv fn is_schema_prefix_kw(up: str) -> bool {
     up == "MAIN" || up == "TEMP" || up == "PG_CATALOG" || up == "SYSTEM"
-        || up == "MEMORY" || up == "INFORMATION_SCHEMA"
+        || up == "DUCKBLOOD" || up == "MEMORY" || up == "INFORMATION_SCHEMA"
 }
 
 priv fn p_is_lambda_kw_start(p: Parser) -> bool {
@@ -751,24 +763,33 @@ priv fn parse_lambda_expr(mut p: Parser) -> ExprId fails { ParseError } {
     if p_is_lambda_kw_start(p) {
         let _ = p_advance(mut p) // LAMBDA
         let params: Vec<str> = []
+        let prev_lp = p.lambda_params.len()
         loop {
-            params.push(p_expect_ident(mut p)?)
+            let pn = p_expect_ident(mut p)?
+            p.lambda_params.push(to_upper_ascii(pn))
+            params.push(move pn)
             if !p_eat_kind(mut p, .Comma) { break }
         }
         p_expect_kind(mut p, .Colon, "':'")?
         let prev = p.in_lambda_arg
         p.in_lambda_arg = false
+        defer {
+            p.in_lambda_arg = prev
+            while p.lambda_params.len() > prev_lp { let _ = try p.lambda_params.pop() }
+        }
         let body = parse_expr(mut p)?
-        p.in_lambda_arg = prev
         return p.arena.add_expr(.Lambda { params: move params, body })
     }
     // Parenthesized arrow lambda: `(x, y) -> expr`, `(x) -> expr`, `() -> expr`
     if p_is_paren_lambda(p) {
         let _ = p_advance(mut p) // '('
         let params: Vec<str> = []
+        let prev_lp = p.lambda_params.len()
         if p_peek(p).kind != .RParen {
             loop {
-                params.push(p_expect_ident(mut p)?)
+                let pn = p_expect_ident(mut p)?
+                p.lambda_params.push(to_upper_ascii(pn))
+                params.push(move pn)
                 if !p_eat_kind(mut p, .Comma) { break }
             }
         }
@@ -776,17 +797,25 @@ priv fn parse_lambda_expr(mut p: Parser) -> ExprId fails { ParseError } {
         p_expect_kind(mut p, .JsonArrow, "'->'")?
         let prev = p.in_lambda_arg
         p.in_lambda_arg = false
+        defer {
+            p.in_lambda_arg = prev
+            while p.lambda_params.len() > prev_lp { let _ = try p.lambda_params.pop() }
+        }
         let body = parse_expr(mut p)?
-        p.in_lambda_arg = prev
         return p.arena.add_expr(.Lambda { params: move params, body })
     }
     // Bare arrow lambda: `x -> expr`
     let param = p_advance(mut p).text
     let _ = p_advance(mut p) // '->'
     let prev = p.in_lambda_arg
+    let prev_lp = p.lambda_params.len()
     p.in_lambda_arg = false
+    p.lambda_params.push(to_upper_ascii(param))
+    defer {
+        p.in_lambda_arg = prev
+        while p.lambda_params.len() > prev_lp { let _ = try p.lambda_params.pop() }
+    }
     let body = parse_expr(mut p)?
-    p.in_lambda_arg = prev
     p.arena.add_expr(.Lambda { params: [move param], body })
 }
 
@@ -1873,9 +1902,14 @@ priv fn parse_signed_pow_expr(mut p: Parser) -> ExprId fails { ParseError } {
     {
         let txt = p_peek(p).text
         if txt == "9223372036854775808" {
-            let _ = (try signs.pop()).ok()
+            let odd_neg = (signs.len() % 2) == 1
+            signs.clear()
             let _ = p_advance(mut p)
-            let base = p.arena.add_expr(.LiteralInt(std.i64.MIN))
+            let base = if odd_neg {
+                p.arena.add_expr(.LiteralInt(std.i64.MIN))
+            } else {
+                p.arena.add_expr(.LiteralFloat(txt))
+            }
             cur = if p_starts_postfix(p) { parse_postfix_tail(mut p, base, false)? } else { base }
             folded = true
         } else {
@@ -2107,12 +2141,14 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
                 let is_schema_qual = false
                 if was_bare_ident {
                     if p.arena.exprs[base.raw.to_u64()] is .ColumnRef { table, name } {
-                        if table.is_empty() && is_schema_prefix_kw(to_upper_ascii(name)) {
+                        let nu = to_upper_ascii(name)
+                        if table.is_empty() && is_schema_prefix_kw(nu) && !p_has_lambda_param(p, nu) {
                             is_schema_qual = true
                         }
                     }
                 } else if p.arena.exprs[base.raw.to_u64()] is .ColumnRef { table, name } {
-                    if !table.is_empty() && is_schema_prefix_kw(to_upper_ascii(name)) {
+                    let tu = to_upper_ascii(table)
+                    if !table.is_empty() && is_schema_prefix_kw(to_upper_ascii(name)) && !p_has_lambda_param(p, tu) {
                         is_schema_qual = true
                     }
                 }
@@ -2121,10 +2157,10 @@ priv fn parse_postfix_tail(mut p: Parser, base_in: ExprId, bare_in: bool) -> Exp
                 was_bare_ident = false
                 continue
             }
-            // Simple `t.col` -> `ColumnRef { table: t, name: col }` when `base` is bare unparenthesized ident
+            // Simple `t.col` -> `ColumnRef { table: t, name: col }` when `base` is bare unparenthesized non-empty ident
             if was_bare_ident {
                 if p.arena.exprs[base.raw.to_u64()] is .ColumnRef { table, name } {
-                    if table.is_empty() {
+                    if table.is_empty() && !name.is_empty() {
                         let tname = name.clone()
                         base = p.arena.add_expr(.ColumnRef { table: move tname, name: move member })
                         was_bare_ident = false
@@ -2325,6 +2361,12 @@ priv fn parse_type_name(mut p: Parser) -> str fails { ParseError } {
 
     // Consume optional `(...)` type arguments (precision, STRUCT fields, MAP args, ENUM values, GEOMETRY CRS)
     if !consumed_row_parens && p_peek(p).kind == .LParen {
+        if up == "ARRAY" {
+            fail ParseError {
+                message: "Parser Error: a list type is written type[], e.g. INTEGER[]"
+                offset: p_peek(p).offset
+            }
+        }
         has_paren_args = true
         let lp = p_advance(mut p)
         let inner_start = lp.offset
@@ -2348,8 +2390,33 @@ priv fn parse_type_name(mut p: Parser) -> str fails { ParseError } {
             }
         }
         let slice = p_slice_src(p, inner_start, close_end)
+        let inner_trimmed = if slice.len() >= 2 && slice.starts_with("(") && slice.ends_with(")") {
+            let iv: view str = slice[1..(slice.len() - 1)]
+            iv.to_owned().trim()
+        } else {
+            ""
+        }
         if up == "TIMESTAMP" {
             ts_prec_slice = slice.clone()
+        } else if up == "FLOAT" || up == "REAL" {
+            if (try std.num.parse_u64(inner_trimmed)).ok() is .Some(prec) && prec >= 1u64 && prec <= 53u64 {
+                buf.clear()
+                buf.push_str(if prec <= 24u64 { "FLOAT" } else { "DOUBLE" })
+            } else if !slice.is_empty() {
+                buf.push_str(slice)
+            }
+        } else if up == "VARCHAR" || up == "CHAR" || up == "CHARACTER" || up == "NVARCHAR"
+            || up == "BPCHAR" || up == "TEXT" || up == "STRING"
+        {
+            let ib: [u8] = inner_trimmed
+            let is_plain_len = !ib.is_empty() && for idx in 0..ib.len() {
+                if ib[idx] < '0' || ib[idx] > '9' { break false }
+            } else {
+                true
+            }
+            if !is_plain_len && !slice.is_empty() {
+                buf.push_str(slice)
+            }
         } else if keep_paren_payload && !slice.is_empty() {
             buf.push_str(slice)
         }
@@ -2374,31 +2441,39 @@ priv fn parse_type_name(mut p: Parser) -> str fails { ParseError } {
             let _ = p_advance(mut p)
             let _ = p_advance(mut p)
             if up == "TIMESTAMP" && !ts_prec_slice.is_empty() {
-                if ts_prec_slice == "(0)" {
-                    buf.clear()
-                    buf.push_str("TIMESTAMP_S")
-                } else if ts_prec_slice == "(3)" {
-                    buf.clear()
-                    buf.push_str("TIMESTAMP_MS")
-                } else if ts_prec_slice == "(9)" {
-                    buf.clear()
-                    buf.push_str("TIMESTAMP_NS")
+                let ts_in = if ts_prec_slice.len() >= 2 {
+                    let tv: view str = ts_prec_slice[1..(ts_prec_slice.len() - 1)]
+                    tv.to_owned().trim()
                 } else {
-                    buf.push_str(" WITHOUT TIME ZONE")
+                    ""
+                }
+                if (try std.num.parse_u64(ts_in)).ok() is .Some(tp) && tp <= 9u64 {
+                    buf.clear()
+                    if tp == 0u64 { buf.push_str("TIMESTAMP_S") }
+                    else if tp <= 3u64 { buf.push_str("TIMESTAMP_MS") }
+                    else if tp <= 6u64 { buf.push_str("TIMESTAMP") }
+                    else { buf.push_str("TIMESTAMP_NS") }
+                } else {
+                    buf.push_str(ts_prec_slice)
                 }
             } else {
                 buf.push_str(" WITHOUT TIME ZONE")
             }
         } else if up == "TIMESTAMP" && !ts_prec_slice.is_empty() {
-            if ts_prec_slice == "(0)" {
+            let ts_in = if ts_prec_slice.len() >= 2 {
+                let tv: view str = ts_prec_slice[1..(ts_prec_slice.len() - 1)]
+                tv.to_owned().trim()
+            } else {
+                ""
+            }
+            if (try std.num.parse_u64(ts_in)).ok() is .Some(tp) && tp <= 9u64 {
                 buf.clear()
-                buf.push_str("TIMESTAMP_S")
-            } else if ts_prec_slice == "(3)" {
-                buf.clear()
-                buf.push_str("TIMESTAMP_MS")
-            } else if ts_prec_slice == "(9)" {
-                buf.clear()
-                buf.push_str("TIMESTAMP_NS")
+                if tp == 0u64 { buf.push_str("TIMESTAMP_S") }
+                else if tp <= 3u64 { buf.push_str("TIMESTAMP_MS") }
+                else if tp <= 6u64 { buf.push_str("TIMESTAMP") }
+                else { buf.push_str("TIMESTAMP_NS") }
+            } else {
+                buf.push_str(ts_prec_slice)
             }
         }
     }
@@ -2429,8 +2504,15 @@ priv fn parse_type_name(mut p: Parser) -> str fails { ParseError } {
         }
     }
 
-    // Generic angle-bracket container types: `LIST<INT>`, `MAP<VARCHAR, LIST<INT>>`, `ROW<a INT>`, `TUPLE<INT, VARCHAR>`
-    if (up == "LIST" || up == "MAP" || up == "ROW" || up == "TUPLE" || up == "UNION")
+    if up == "MAP" && p_peek(p).kind == .Lt {
+        fail ParseError {
+            message: "Parser Error: a map type is written with parentheses: MAP(key_type, value_type)"
+            offset: p_peek(p).offset
+        }
+    }
+
+    // Generic angle-bracket container types: `LIST<INT>`, `ROW<a INT>`, `TUPLE<INT, VARCHAR>`
+    if (up == "LIST" || up == "ROW" || up == "TUPLE" || up == "UNION")
         && p_peek(p).kind == .Lt
     {
         let lt = p_advance(mut p)
@@ -3169,7 +3251,7 @@ priv fn parse_window_spec(mut p: Parser, ignore_nulls: bool) -> WindowSpec fails
     // Named window reference: `OVER w`
     if p_peek(p).kind != .LParen {
         let wref = p_expect_ident(mut p)?
-        return WindowSpec { ignore_nulls, window_ref: move wref }
+        return WindowSpec { ignore_nulls, window_ref: move wref, has_parens: false }
     }
     p_expect_kind(mut p, .LParen, "'('")?
     let window_ref = ""
@@ -3451,7 +3533,7 @@ priv fn parse_func_call_tail(
                 && (p_peek_at(p, 1).kind == .ColonEq || p_peek_at(p, 1).kind == .FatArrow)
             {
                 let kt = p_advance(mut p)
-                if kt.text.is_empty() && fn_name != "STRUCT_PACK" {
+                if kt.text.is_empty() && fn_name == "UNNEST" {
                     fail ParseError {
                         message: "Binder Error: Unsupported parameter \"\" for $fn_name"
                         offset: kt.offset
@@ -3578,7 +3660,15 @@ priv fn parse_func_call_tail(
         }
         if !has_over && is_ordered_set && !wg_ord_saved.is_empty() && args.len() == 1 {
             let q_arg = args[0]
-            args = [wg_ord_saved[0].expr, q_arg]
+            if wg_ord_saved[0].desc && named_args.is_empty()
+                && (fn_name == "PERCENTILE_CONT" || fn_name == "PERCENTILE_DISC")
+            {
+                args = []
+                named_args = [("QUANTILE", q_arg)]
+                agg_order_by = move wg_ord_saved
+            } else {
+                args = [wg_ord_saved[0].expr, q_arg]
+            }
         } else {
             agg_order_by = move wg_ord_saved
         }
@@ -4120,30 +4210,36 @@ priv fn parse_ident_primary(mut p: Parser) -> (ExprId, bool) fails { ParseError 
             let s = p_advance(mut p)
             return (p.arena.add_expr(.LiteralDate(s.text)), false)
         }
-        if (up == "TIMESTAMP" || up == "TIMESTAMPTZ" || up == "TIMESTAMP_TZ"
-            || up == "TIMESTAMP_S" || up == "TIMESTAMP_MS" || up == "TIMESTAMP_US" || up == "TIMESTAMP_NS"
-            || up == "TIMESTAMPTZ_S" || up == "TIMESTAMPTZ_MS" || up == "TIMESTAMPTZ_US"
-            || up == "TIMESTAMPTZ_NS" || up == "TIMESTAMP_TZ_NS")
-            && p_peek_at(p, 1).kind == .StringLit
-        {
+        if up == "TIMESTAMP" && p_peek_at(p, 1).kind == .StringLit {
             let _ = p_advance(mut p)
             let s = p_advance(mut p)
             return (p.arena.add_expr(.LiteralTimestamp(s.text)), false)
         }
-        if (up == "TIME" || up == "TIMETZ" || up == "TIME_TZ" || up == "TIME_NS" || up == "TIME_S"
-            || up == "TIME_MS" || up == "TIME_US" || up == "UUID" || up == "JSON" || up == "BLOB"
-            || up == "BYTEA" || up == "BINARY" || up == "VARBINARY" || up == "BITSTRING"
-            || up == "BIT" || up == "GEOMETRY" || up == "DECIMAL" || up == "NUMERIC"
-            || up == "VARINT" || up == "BIGNUM")
-            && p_peek_at(p, 1).kind == .StringLit
-        {
-            let _ = p_advance(mut p)
-            let s = p_advance(mut p)
-            let lit = p.arena.add_expr(.LiteralStr(s.text))
-            return (p.arena.add_expr(.Cast { expr: lit, target_type: up }), false)
-        }
         if up == "INTERVAL" && p_is_interval_start(p) {
             return (parse_interval_literal(mut p)?, false)
+        }
+        // General SQL typed string literals: `<type_name> 'literal'` (e.g. `DECIMAL(4,2) '1.23'`,
+        // `STRUCT(a INT) '{"a":1}'`, `INTEGER[] '[1,2,3]'`, `TIMESTAMP WITH TIME ZONE '...'`, `CHARACTER VARYING 'x'`)
+        if !is_strict_reserved_kw(up) && up != "INTERVAL" && up != "COLUMNS" && up != "EXISTS"
+            && up != "CAST" && up != "TRY_CAST" && up != "TRY"
+            && {
+                let n1 = p_peek_at(p, 1)
+                n1.kind == .StringLit || n1.kind == .LParen || n1.kind == .LBracket
+                    || (n1.kind == .Ident && {
+                        let n1u = to_upper_ascii(n1.text)
+                        n1u == "WITH" || n1u == "WITHOUT" || n1u == "VARYING" || n1u == "PRECISION"
+                            || n1u == "CHARACTER" || n1u == "CHAR" || n1u == "VARCHAR" || n1u == "VARBINARY"
+                            || n1u == "ARRAY" || up == "UNSIGNED"
+                    })
+            }
+        {
+            let saved_pos = p.pos
+            if (try parse_type_name(mut p)).ok() is .Some(ty_name) && p_peek(p).kind == .StringLit {
+                let s = p_advance(mut p)
+                let lit = p.arena.add_expr(.LiteralStr(s.text))
+                return (p.arena.add_expr(.Cast { expr: lit, target_type: move ty_name }), false)
+            }
+            p.pos = saved_pos
         }
         if up == "EXISTS" && p_peek_at(p, 1).kind == .LParen {
             let _ = p_advance(mut p)
@@ -5208,6 +5304,16 @@ priv fn parse_match_recognize(mut p: Parser, source: TableRefId) -> TableRefId f
     })
 }
 
+priv fn p_merge_table_alias(prefix_alias: str, trailing_alias: str, offset: u64) -> str fails { ParseError } {
+    if !prefix_alias.is_empty() && !trailing_alias.is_empty() {
+        fail ParseError {
+            message: "Parser Error: Table reference cannot have two aliases"
+            offset
+        }
+    }
+    if trailing_alias.is_empty() { prefix_alias.clone() } else { trailing_alias.clone() }
+}
+
 priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
     let prefix_alias = ""
     if (p_peek(p).kind == .Ident || p_peek(p).kind == .QuotedIdent)
@@ -5257,8 +5363,9 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
                 fail ParseError { message: "expected ')' closing DESCRIBE/SUMMARIZE/SHOW subquery", offset: lp.offset }
             }
             let stmt_sql = p_slice_src(p, stmt_start, stmt_end)
+            let alias_off = p_peek(p).offset
             let trailing_alias = parse_optional_table_alias(mut p)?
-            let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+            let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
             let _ = parse_optional_col_aliases(mut p, alias)?
             p.arena.add_table_ref(.DescribeSubquery { stmt_sql, alias })
         } else if p_is_query_start(p) {
@@ -5266,8 +5373,9 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
             let q = try { parse_query(mut p)? } catch { e => { p.in_subquery_depth -= 1u32; fail e } }
             p.in_subquery_depth -= 1u32
             p_expect_kind(mut p, .RParen, "')'")?
+            let alias_off = p_peek(p).offset
             let trailing_alias = parse_optional_table_alias(mut p)?
-            let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+            let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
             let col_aliases = parse_optional_col_aliases(mut p, alias)?
             p.arena.add_table_ref(.Subquery { query: q, alias, col_aliases: move col_aliases, lateral })
         } else {
@@ -5281,8 +5389,9 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
                     offset: rp_off
                 }
             }
+            let alias_off = p_peek(p).offset
             let trailing_alias = parse_optional_table_alias(mut p)?
-            let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+            let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
             let col_aliases = parse_optional_col_aliases(mut p, alias)?
             if !alias.is_empty() {
                 let star = p.arena.add_expr(.Star { table: "", exclude: [] })
@@ -5298,15 +5407,17 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
     } else if p_is_kw(p, "VALUES") {
         // Unparenthesized `FROM VALUES (1, 'a'), (2, 'b') AS t(a, b)`
         let q = parse_select_core(mut p, [])?
+        let alias_off = p_peek(p).offset
         let trailing_alias = parse_optional_table_alias(mut p)?
-        let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+        let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
         let col_aliases = parse_optional_col_aliases(mut p, alias)?
         p.arena.add_table_ref(.Subquery { query: q, alias, col_aliases: move col_aliases, lateral })
     } else if p_peek(p).kind == .StringLit {
         // DuckDB-style direct file path: `FROM 's3://lake/events.parquet' AS e`
         let t = p_advance(mut p)
+        let alias_off = p_peek(p).offset
         let trailing_alias = parse_optional_table_alias(mut p)?
-        let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+        let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
         let _ = parse_optional_col_aliases(mut p, alias)?
         p.arena.add_table_ref(.File { uri: t.text, alias })
     } else {
@@ -5319,8 +5430,9 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
                 let _ = p_advance(mut p)
                 with_ordinality = true
             }
+            let alias_off = p_peek(p).offset
             let trailing_alias = parse_optional_table_alias(mut p)?
-            let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+            let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
             let col_aliases = parse_optional_col_aliases(mut p, alias)?
             p.arena.add_table_ref(.TableFunc {
                 name: to_upper_ascii(name)
@@ -5333,8 +5445,9 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
             })
         } else {
             let version = parse_optional_at_version(mut p)?
+            let alias_off = p_peek(p).offset
             let trailing_alias = parse_optional_table_alias(mut p)?
-            let alias = if trailing_alias.is_empty() { prefix_alias.clone() } else { move trailing_alias }
+            let alias = p_merge_table_alias(prefix_alias, trailing_alias, alias_off)?
             let col_aliases = parse_optional_col_aliases(mut p, alias)?
             if version.is_none() {
                 version = parse_optional_at_version(mut p)?
@@ -5561,10 +5674,11 @@ priv fn parse_table_factor(mut p: Parser) -> TableRefId fails { ParseError } {
     tr
 }
 
-priv fn parse_join_by_clause(mut p: Parser) -> JoinKind fails { ParseError } {
+priv fn parse_join_by_clause(mut p: Parser) -> (JoinKind, bool) fails { ParseError } {
     let _ = p_advance(mut p) // BY
     p_expect_kind(mut p, .LParen, "'('")?
     let kind: JoinKind = .Inner
+    let swap_sides = false
     loop {
         if p_peek(p).kind == .RParen { break }
         let opt_tok = p_peek(p)
@@ -5580,18 +5694,31 @@ priv fn parse_join_by_clause(mut p: Parser) -> JoinKind fails { ParseError } {
             }
             if jt == "INNER" {
                 kind = .Inner
+                swap_sides = false
             } else if jt == "LEFT" || jt == "LEFT_OUTER" || jt == "SINGLE" || jt == "MARK" {
                 kind = .Left
+                swap_sides = false
             } else if jt == "RIGHT" || jt == "RIGHT_OUTER" {
                 kind = .Right
+                swap_sides = false
             } else if jt == "FULL" || jt == "OUTER" || jt == "FULL_OUTER" {
                 kind = .Full
-            } else if jt == "SEMI" || jt == "LEFT_SEMI" || jt == "RIGHT_SEMI" {
+                swap_sides = false
+            } else if jt == "SEMI" || jt == "LEFT_SEMI" {
                 kind = .Semi
-            } else if jt == "ANTI" || jt == "LEFT_ANTI" || jt == "RIGHT_ANTI" {
+                swap_sides = false
+            } else if jt == "RIGHT_SEMI" {
+                kind = .Semi
+                swap_sides = true
+            } else if jt == "ANTI" || jt == "LEFT_ANTI" {
                 kind = .Anti
+                swap_sides = false
+            } else if jt == "RIGHT_ANTI" {
+                kind = .Anti
+                swap_sides = true
             } else if jt == "CROSS" {
                 kind = .Cross
+                swap_sides = false
             } else {
                 fail ParseError {
                     message: "Parser Error: '$raw_jt' is not a valid join type"
@@ -5607,7 +5734,7 @@ priv fn parse_join_by_clause(mut p: Parser) -> JoinKind fails { ParseError } {
         if !p_eat_kind(mut p, .Comma) { break }
     }
     p_expect_kind(mut p, .RParen, "')'")?
-    kind
+    (kind, swap_sides)
 }
 
 priv fn p_starts_join_kw(p: Parser) -> bool {
@@ -5630,6 +5757,14 @@ priv fn parse_from_joins(mut p: Parser, left_in: TableRefId, allow_comma: bool) 
         if allow_comma && p_eat_kind(mut p, .Comma) {
             if p_at_clause_or_end(p) { break }
             let right = parse_table_factor(mut p)?
+            if p_starts_join_kw(p) {
+                if p.expr_depth >= 180u32 {
+                    fail ParseError { message: "Max expression depth limit of 180 exceeded", offset: p_peek(p).offset }
+                }
+                p.expr_depth += 1u32
+                right = try { parse_from_joins(mut p, right, false)? } catch { e => { p.expr_depth -= 1u32; fail e } }
+                p.expr_depth -= 1u32
+            }
             left = p.arena.add_table_ref(.Join {
                 left
                 right
@@ -5640,12 +5775,16 @@ priv fn parse_from_joins(mut p: Parser, left_in: TableRefId, allow_comma: bool) 
             continue
         }
         let has_join_by = false
+        let swap_sides = false
         let is_positional = false
         let asof_tag = ""
+        let natural_tag = ""
         let jkind: Option<JoinKind> = if p_eat_kw(mut p, "JOIN") {
             if p_is_kw(p, "BY") && p_peek_at(p, 1).kind == .LParen {
                 has_join_by = true
-                .Some(parse_join_by_clause(mut p)?)
+                let (jb_k, jb_swap) = parse_join_by_clause(mut p)?
+                swap_sides = jb_swap
+                .Some(jb_k)
             } else {
                 .Some(.Inner)
             }
@@ -5698,10 +5837,35 @@ priv fn parse_from_joins(mut p: Parser, left_in: TableRefId, allow_comma: bool) 
             p_expect_kw(mut p, "JOIN")?
             .Some(.Anti)
         } else if p_eat_kw(mut p, "NATURAL") {
-            if p_eat_kw(mut p, "LEFT") || p_eat_kw(mut p, "RIGHT") || p_eat_kw(mut p, "FULL") {
-                let _ = p_eat_kw(mut p, "OUTER") || p_eat_kw(mut p, "SEMI") || p_eat_kw(mut p, "ANTI")
+            if p_eat_kw(mut p, "LEFT") {
+                if p_eat_kw(mut p, "SEMI") {
+                    natural_tag = "__NATURAL_SEMI__"
+                } else if p_eat_kw(mut p, "ANTI") {
+                    natural_tag = "__NATURAL_ANTI__"
+                } else {
+                    let _ = p_eat_kw(mut p, "OUTER")
+                    natural_tag = "__NATURAL_LEFT__"
+                }
+            } else if p_eat_kw(mut p, "RIGHT") {
+                if p_eat_kw(mut p, "SEMI") {
+                    natural_tag = "__NATURAL_SEMI__"
+                    swap_sides = true
+                } else if p_eat_kw(mut p, "ANTI") {
+                    natural_tag = "__NATURAL_ANTI__"
+                    swap_sides = true
+                } else {
+                    let _ = p_eat_kw(mut p, "OUTER")
+                    natural_tag = "__NATURAL_RIGHT__"
+                }
+            } else if p_eat_kw(mut p, "FULL") {
+                let _ = p_eat_kw(mut p, "OUTER")
+                natural_tag = "__NATURAL_FULL__"
+            } else if p_eat_kw(mut p, "SEMI") {
+                natural_tag = "__NATURAL_SEMI__"
+            } else if p_eat_kw(mut p, "ANTI") {
+                natural_tag = "__NATURAL_ANTI__"
             } else {
-                let _ = p_eat_kw(mut p, "INNER") || p_eat_kw(mut p, "SEMI") || p_eat_kw(mut p, "ANTI")
+                let _ = p_eat_kw(mut p, "INNER")
             }
             p_expect_kw(mut p, "JOIN")?
             .Some(.Natural)
@@ -5823,7 +5987,14 @@ priv fn parse_from_joins(mut p: Parser, left_in: TableRefId, allow_comma: bool) 
         } else if !has_join_by && kind != .Cross && kind != .Natural {
             fail p_syntax_err(p, p_peek(p), "a join needs a condition after the table: ON condition or USING (column)")
         }
-        left = p.arena.add_table_ref(.Join { left, right, kind, on, using_cols: move using_cols })
+        if !natural_tag.is_empty() && using_cols.is_empty() {
+            using_cols.push(natural_tag)
+        }
+        left = if swap_sides {
+            p.arena.add_table_ref(.Join { left: right, right: left, kind, on, using_cols: move using_cols })
+        } else {
+            p.arena.add_table_ref(.Join { left, right, kind, on, using_cols: move using_cols })
+        }
         while p_is_kw(p, "MATCH_RECOGNIZE") && p_peek_at(p, 1).kind == .LParen {
             left = parse_match_recognize(mut p, left)?
         }
@@ -6856,6 +7027,35 @@ priv fn parse_with_ctes(mut p: Parser) -> Vec<CteDef> fails { ParseError } {
             }
             copy_sql = p_slice_src(p, c_start, c_end)
             p.arena.add_query(.Select(SelectStmt {}))
+        } else if p_is_kw(p, "SHOW") || p_is_kw(p, "DESCRIBE")
+            || p_is_kw(p, "DESC") || p_is_kw(p, "SUMMARIZE")
+        {
+            let stmt_start = p_peek(p).offset
+            let depth: u32 = 1u32
+            let stmt_end = stmt_start
+            while depth > 0u32 && p_peek(p).kind != .Eof {
+                let tok = p_peek(p)
+                if tok.kind == .LParen {
+                    depth += 1u32
+                    let _ = p_advance(mut p)
+                } else if tok.kind == .RParen {
+                    depth -= 1u32
+                    if depth == 0u32 {
+                        stmt_end = tok.offset
+                        break
+                    }
+                    let _ = p_advance(mut p)
+                } else {
+                    let _ = p_advance(mut p)
+                }
+            }
+            let stmt_sql = p_slice_src(p, stmt_start, stmt_end)
+            let dtr = p.arena.add_table_ref(.DescribeSubquery { stmt_sql, alias: "" })
+            let star = p.arena.add_expr(.Star { table: "", exclude: [] })
+            p.arena.add_query(.Select(SelectStmt {
+                items: [SelectItem { expr: star, alias: "" }]
+                from: .Some(dtr)
+            }))
         } else if p_is_kw(p, "INSERT") || p_is_kw(p, "UPDATE")
             || p_is_kw(p, "DELETE") || p_is_kw(p, "MERGE")
         {
@@ -6960,9 +7160,22 @@ priv fn parse_query_with_ctes(mut p: Parser, move ctes: Vec<CteDef>) -> QueryId 
         }
     }
 
+    let seen_limit_by = false
+    let last_limit_was_all = false
+    let last_limit_had_percent = false
+    let last_limit_had_param = false
+    let last_offset_had_param = false
     loop {
         if p_eat_kw(mut p, "LIMIT") {
-            if p_eat_kw(mut p, "ALL") || p_eat_kw(mut p, "NULL") {
+            last_limit_was_all = false
+            last_limit_had_percent = false
+            last_limit_had_param = false
+            if p_eat_kw(mut p, "ALL") {
+                last_limit_was_all = true
+                limit = .None
+                limit_expr = .None
+                limit_percent = false
+            } else if p_eat_kw(mut p, "NULL") {
                 limit = .None
                 limit_expr = .None
                 limit_percent = false
@@ -6977,8 +7190,12 @@ priv fn parse_query_with_ctes(mut p: Parser, move ctes: Vec<CteDef>) -> QueryId 
                 p.allow_trailing_percent = true
                 let e = parse_expr(mut p)?
                 p.allow_trailing_percent = prev_pct
+                if p.arena.exprs[e.raw.to_u64()] is .Param { .. } {
+                    last_limit_had_param = true
+                }
                 if p_eat_kind(mut p, .Percent) || p_eat_kw(mut p, "PERCENT") {
                     limit_percent = true
+                    last_limit_had_percent = true
                     limit_expr = .Some(e)
                     limit = .None
                 } else {
@@ -6986,23 +7203,90 @@ priv fn parse_query_with_ctes(mut p: Parser, move ctes: Vec<CteDef>) -> QueryId 
                     limit = .None
                 }
             }
-            if p_eat_kw(mut p, "BY") {
+            if p_is_kw(p, "BY") {
+                let by_off = p_peek(p).offset
+                let _ = p_advance(mut p)
+                if last_limit_was_all || last_limit_had_percent || seen_limit_by {
+                    fail ParseError {
+                        message: "Parser Error: syntax error at or near \"BY\""
+                        offset: by_off
+                    }
+                }
+                if last_limit_had_param {
+                    fail ParseError {
+                        message: "Binder Error: The LIMIT and OFFSET of a LIMIT BY clause must be constant integers"
+                        offset: by_off
+                    }
+                }
+                if p_is_kw(p, "ALL") {
+                    fail ParseError {
+                        message: "Parser Error: syntax error at or near \"ALL\""
+                        offset: p_peek(p).offset
+                    }
+                }
                 loop {
-                    let _ = parse_expr(mut p)?
+                    let be_off = p_peek(p).offset
+                    let be = parse_expr(mut p)?
+                    if p.arena.exprs[be.raw.to_u64()] is .Param { .. } {
+                        fail ParseError {
+                            message: "Binder Error: Parameter not supported in LIMIT BY clause"
+                            offset: be_off
+                        }
+                    }
                     if !p_eat_kind(mut p, .Comma) { break }
                 }
+                seen_limit_by = true
             }
             continue
         }
         if p_eat_kw(mut p, "OFFSET") {
+            last_offset_had_param = false
             if p_peek(p).kind == .IntLit
                 && (p_at_limit_percent_end(p, 1) || p_is_kw_at(p, 1, "ROW") || p_is_kw_at(p, 1, "ROWS"))
             {
                 offset = .Some(parse_u64_lit(mut p)?)
             } else {
-                offset_expr = .Some(parse_expr(mut p)?)
+                let oe = parse_expr(mut p)?
+                if p.arena.exprs[oe.raw.to_u64()] is .Param { .. } {
+                    last_offset_had_param = true
+                }
+                offset_expr = .Some(oe)
             }
             let _ = p_eat_kw(mut p, "ROWS") || p_eat_kw(mut p, "ROW")
+            if p_is_kw(p, "BY") {
+                let by_off = p_peek(p).offset
+                let _ = p_advance(mut p)
+                if last_limit_was_all || last_limit_had_percent || seen_limit_by {
+                    fail ParseError {
+                        message: "Parser Error: syntax error at or near \"BY\""
+                        offset: by_off
+                    }
+                }
+                if last_limit_had_param || last_offset_had_param {
+                    fail ParseError {
+                        message: "Binder Error: The LIMIT and OFFSET of a LIMIT BY clause must be constant integers"
+                        offset: by_off
+                    }
+                }
+                if p_is_kw(p, "ALL") {
+                    fail ParseError {
+                        message: "Parser Error: syntax error at or near \"ALL\""
+                        offset: p_peek(p).offset
+                    }
+                }
+                loop {
+                    let be_off = p_peek(p).offset
+                    let be = parse_expr(mut p)?
+                    if p.arena.exprs[be.raw.to_u64()] is .Param { .. } {
+                        fail ParseError {
+                            message: "Binder Error: Parameter not supported in LIMIT BY clause"
+                            offset: be_off
+                        }
+                    }
+                    if !p_eat_kind(mut p, .Comma) { break }
+                }
+                seen_limit_by = true
+            }
             continue
         }
         if p_eat_kw(mut p, "FETCH") {
@@ -7520,9 +7804,10 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
     }
     if p_eat_kw(mut p, "EXPORT") {
         p_expect_kw(mut p, "DATABASE")?
+        let db_name = ""
         if p_peek(p).kind != .StringLit && p_is_kw_at(p, 1, "TO") {
             let db_tok = p_peek(p)
-            let db_name = p_expect_ident(mut p)?
+            db_name = p_expect_ident(mut p)?
             if db_name.is_empty() {
                 fail ParseError { message: "Parser Error: Empty database name not supported", offset: db_tok.offset }
             }
@@ -7556,14 +7841,94 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             }
             p_expect_kind(mut p, .RParen, "')'")?
         } else if p_peek(p).kind == .Ident {
-            let bad = p_peek(p)
-            let bkw = to_upper_ascii(bad.text)
-            fail ParseError {
-                message: "Parser Error: $bkw is an option that goes in parentheses: (FORMAT csv, HEADER)"
-                offset: bad.offset
+            // Legacy unparenthesized COPY options on EXPORT DATABASE (e.g. `DELIMITER '|'`, `CSV QUOTE '*' FORCE QUOTE *`, `NULL 'nil'`, `HEADER`)
+            loop {
+                if p_peek(p).kind != .Ident { break }
+                let bkw = to_upper_ascii(p_peek(p).text)
+                if bkw == "CSV" || bkw == "PARQUET" || bkw == "JSON" || bkw == "BINARY" {
+                    let _ = p_advance(mut p)
+                    format = move bkw
+                } else if bkw == "HEADER" || bkw == "AUTO_DETECT" || bkw == "NULL_PADDING"
+                    || bkw == "IGNORE_ERRORS" || bkw == "ALLOW_QUOTED_NULLS"
+                {
+                    let _ = p_advance(mut p)
+                    if p_peek(p).kind == .Ident
+                        && (to_upper_ascii(p_peek(p).text) == "TRUE" || to_upper_ascii(p_peek(p).text) == "FALSE")
+                    {
+                        options.push((move bkw, p_advance(mut p).text))
+                    } else {
+                        options.push((move bkw, "true"))
+                    }
+                } else if bkw == "FORCE"
+                    && (p_is_kw_at(p, 1, "QUOTE") || p_is_kw_at(p, 1, "NOT") || p_is_kw_at(p, 1, "NULL"))
+                {
+                    let _ = p_advance(mut p) // FORCE
+                    let fkey = if p_eat_kw(mut p, "QUOTE") {
+                        "FORCE_QUOTE"
+                    } else if p_eat_kw(mut p, "NOT") {
+                        p_expect_kw(mut p, "NULL")?
+                        "FORCE_NOT_NULL"
+                    } else {
+                        let _ = p_advance(mut p) // NULL
+                        "FORCE_NULL"
+                    }
+                    let val = if p_eat_kind(mut p, .Star) {
+                        "*"
+                    } else if p_peek(p).kind == .LParen {
+                        let lp = p_advance(mut p)
+                        let depth: u32 = 1u32
+                        let close_end: u64 = lp.offset + 1
+                        while depth > 0u32 && p_peek(p).kind != .Eof {
+                            let tok = p_advance(mut p)
+                            if tok.kind == .LParen { depth += 1u32 }
+                            else if tok.kind == .RParen {
+                                depth -= 1u32
+                                if depth == 0u32 { close_end = tok.offset + 1 }
+                            }
+                        }
+                        p_slice_src(p, lp.offset, close_end)
+                    } else {
+                        parse_option_value_str(mut p)?
+                    }
+                    options.push((fkey, move val))
+                } else if (bkw == "PARTITION" || bkw == "PARTITIONED" || bkw == "ORDER") && p_is_kw_at(p, 1, "BY") {
+                    let _ = p_advance(mut p)
+                    let _ = p_advance(mut p)
+                    let norm_k = if bkw == "ORDER" { "ORDER_BY" } else { "PARTITION_BY" }
+                    if p_peek(p).kind == .LParen {
+                        let lp = p_advance(mut p)
+                        let depth: u32 = 1u32
+                        let close_end: u64 = lp.offset + 1
+                        while depth > 0u32 && p_peek(p).kind != .Eof {
+                            let tok = p_advance(mut p)
+                            if tok.kind == .LParen { depth += 1u32 }
+                            else if tok.kind == .RParen {
+                                depth -= 1u32
+                                if depth == 0u32 { close_end = tok.offset + 1 }
+                            }
+                        }
+                        options.push((norm_k, p_slice_src(p, lp.offset, close_end)))
+                    } else {
+                        options.push((norm_k, parse_option_value_str(mut p)?))
+                    }
+                } else if bkw == "DELIMITER" || bkw == "QUOTE" || bkw == "ESCAPE"
+                    || bkw == "NULL" || bkw == "ENCODING"
+                {
+                    let _ = p_advance(mut p)
+                    let _ = p_eat_kw(mut p, "AS")
+                    let val = parse_option_value_str(mut p)?
+                    options.push((move bkw, move val))
+                } else {
+                    let bad = p_peek(p)
+                    fail ParseError {
+                        message: "Parser Error: $bkw is an option that goes in parentheses: (FORMAT csv, HEADER)"
+                        offset: bad.offset
+                    }
+                }
+                let _ = p_eat_kind(mut p, .Comma)
             }
         }
-        return .ExportDatabase { dir, format, options: move options }
+        return .ExportDatabase { dir, format, options: move options, db_name }
     }
     if p_eat_kw(mut p, "IMPORT") {
         p_expect_kw(mut p, "DATABASE")?
@@ -7712,6 +8077,11 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             let q = parse_query(mut p)?
             return .Describe { target: "", query: .Some(q) }
         }
+        if p_is_kw(p, "ALL") && p_is_kw_at(p, 1, "TABLES") {
+            let _ = p_advance(mut p)
+            let _ = p_advance(mut p)
+            return .Describe { target: "ALL", query: .None }
+        }
         let t = p_peek(p)
         let target = if t.kind == .StringLit {
             let _ = p_advance(mut p)
@@ -7738,6 +8108,23 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
     if p_eat_kw(mut p, "SHOW") {
         if p_peek(p).kind == .Eof || p_peek(p).kind == .Semi {
             return .ShowTables
+        }
+        if p_is_kw(p, "EXTERNAL") && p_is_kw_at(p, 1, "RESOURCE") && p_is_kw_at(p, 2, "TYPES") {
+            let _ = p_advance(mut p) // EXTERNAL
+            let _ = p_advance(mut p) // RESOURCE
+            let _ = p_advance(mut p) // TYPES
+            let tf = p.arena.add_table_ref(.TableFunc {
+                name: "DUCKDB_EXTERNAL_RESOURCE_TYPES"
+                args: []
+                named_args: []
+                alias: ""
+            })
+            let star = p.arena.add_expr(.Star { table: "", exclude: [] })
+            let q = p.arena.add_query(.Select(SelectStmt {
+                items: [SelectItem { expr: star, alias: "" }]
+                from: .Some(tf)
+            }))
+            return .Query(q)
         }
         if p_is_kw(p, "ALL") && p_is_kw_at(p, 1, "EXTERNAL") && p_is_kw_at(p, 2, "RESOURCES") {
             let _ = p_advance(mut p) // ALL
@@ -8139,6 +8526,7 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
                     let known_opt = norm_k == "TYPE" || norm_k == "READ_ONLY" || norm_k == "READ_WRITE"
                         || norm_k == "STORAGE_VERSION" || norm_k == "BLOCK_SIZE" || norm_k == "ROW_GROUP_SIZE"
                         || norm_k == "DATA_PATH" || norm_k == "ENCRYPTION_KEY" || norm_k == "ENCRYPTION_CIPHER"
+                        || norm_k == "DEBUG_ENCRYPTION_VERSION"
                         || norm_k == "COMPRESS" || norm_k == "COMPRESSED_MATERIALIZATION"
                         || norm_k == "META_DATA_PATH" || norm_k == "METADATA_PATH" || norm_k == "METADATA_SCHEMA"
                         || norm_k == "SNAPSHOT_VERSION" || norm_k == "SNAPSHOT_TIME"
@@ -8151,6 +8539,7 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
                         || norm_k == "TEMP_DIRECTORY" || norm_k == "DEFAULT_BLOCK_SIZE"
                         || norm_k == "ENABLE_CHECKPOINT_ON_SHUTDOWN" || norm_k == "CHECKPOINT_ON_SHUTDOWN"
                         || norm_k == "MEMORY_LIMIT" || norm_k == "DEBUG_ALLOW_INCOMPATIBLE_STORAGE"
+                        || norm_k == "HIDDEN" || norm_k == "DEFAULT_TABLE"
                     if !known_opt {
                         fail ParseError {
                             message: "Binder Error: Unrecognized option for attach \"$k\""
@@ -8609,18 +8998,33 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             } else {
                 "__default"
             }
+            let storage_name = ""
             if p_eat_kw(mut p, "IN") {
                 let st_off = p_peek(p).offset
                 let st_name = p_expect_ident(mut p)?
                 if st_name.is_empty() {
                     fail ParseError { message: "Parser Error: Empty secret storage name not supported", offset: st_off }
                 }
-                if is_persistent && to_upper_ascii(st_name) == "CONNECTION" {
+                let st_up = to_upper_ascii(st_name)
+                if st_up == "TRANSACTION" {
                     fail ParseError {
-                        message: "Invalid Input Error: Cannot create persistent secret in connection storage"
+                        message: "Binder Error: Transaction-scoped secrets cannot be created through SQL"
                         offset: st_off
                     }
                 }
+                if is_persistent && (st_up == "CONNECTION" || st_up == "MEMORY") {
+                    fail ParseError {
+                        message: "Invalid Input Error: Cannot create persistent secrets in a temporary secret storage"
+                        offset: st_off
+                    }
+                }
+                if is_temp && st_up == "LOCAL_FILE" {
+                    fail ParseError {
+                        message: "Invalid Input Error: Cannot create temporary secrets in a persistent secret storage"
+                        offset: st_off
+                    }
+                }
+                storage_name = move st_name
             }
             let lp_off = p_peek(p).offset
             p_expect_kind(mut p, .LParen, "'('")?
@@ -8653,6 +9057,9 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
             }
             if is_persistent {
                 options.push(("PERSISTENT", "true"))
+            }
+            if !storage_name.is_empty() {
+                options.push(("STORAGE", move storage_name))
             }
             return .CreateSecret {
                 name: move sname
@@ -9127,7 +9534,8 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
         }
     }
     if p_eat_kw(mut p, "DROP") {
-        let _ = p_eat_kw(mut p, "PERSISTENT") || p_eat_kw(mut p, "TEMPORARY") || p_eat_kw(mut p, "TEMP")
+        let drop_temp = p_eat_kw(mut p, "TEMPORARY") || p_eat_kw(mut p, "TEMP")
+        let _drop_persistent = if !drop_temp { p_eat_kw(mut p, "PERSISTENT") } else { false }
         if p_eat_kw(mut p, "EXTENSION") {
             p_expect_kw(mut p, "REPOSITORY")?
             if p_eat_kw(mut p, "IF") {
@@ -9167,6 +9575,12 @@ priv fn parse_stmt_inner(mut p: Parser) -> Stmt fails { ParseError } {
                 let st_name = p_expect_ident(mut p)?
                 if st_name.is_empty() {
                     fail ParseError { message: "Parser Error: Empty secret storage name not supported", offset: st_off }
+                }
+                if drop_temp {
+                    fail ParseError {
+                        message: "Invalid Input Error: Can not combine TEMPORARY with specifying a storage for drop secret"
+                        offset: st_off
+                    }
                 }
             }
             if p_is_kw(p, "CASCADE") || p_is_kw(p, "RESTRICT") {
